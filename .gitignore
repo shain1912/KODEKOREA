@@ -21,3 +21,6 @@ __pycache__/
 .idea/
 
 infra/supabase/.temp/
+
+agents/runs/
+
