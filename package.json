@@ -1,0 +1,14 @@
+{
+  "name": "kodekorea-agents",
+  "version": "0.0.0",
+  "private": true,
+  "description": "KODEKOREA marketing-agent monorepo (Phase 0 scaffolding).",
+  "packageManager": "pnpm@9.0.0",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "lint": "echo 'lint not configured yet'",
+    "test": "echo 'tests not configured yet'"
+  }
+}
