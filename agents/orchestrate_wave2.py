@@ -48,6 +48,29 @@ MINIMAX_BASE_URL = "https://api.minimax.io/anthropic"
 MODEL = "MiniMax-M2.7"
 MAX_TOKENS_PER_PHASE = {"scout": 8192, "architect": 12288, "builder": 16384}
 
+# User decisions (locked in after Scout phase) — injected into Architect prompts.
+DECISIONS = {
+    "drive_auth": "Google Service Account (Workspace 관리자 권한으로 발급).",
+    "chunking": (
+        "문서 타입별 가변 청킹. 제안서=섹션 단위 800-1200 토큰, "
+        "커리큘럼=챕터 단위 600 토큰, 케이스 스터디=600 토큰, "
+        "단가표=표 단위 200 토큰, 인력=인물 단위 300 토큰."
+    ),
+    "alert_channel": "Discord (DISCORD_WEBHOOK_URL). Slack/카카오워크는 옵션 폴백.",
+    "pricing": (
+        "Supabase public.model_pricing 테이블 (마이그레이션 0004로 생성됨). "
+        "agent_runs.cost_usd는 토큰 카운트 × 해당 모델 단가로 컴퓨트. "
+        "단가가 NULL이면 cost_usd도 NULL. 단가 갱신은 별도 마이그레이션."
+    ),
+    "eval_seed": [
+        "우리 회사 이전에 비슷한 RAG 프로젝트 했나?",
+        "부산권 AI 교육 프로젝트 레퍼런스 있나?",
+        "Claude Code 컨설팅 단가 얼마였지?",
+        "바이브코딩 커리큘럼 시간 분배 어떻게 했어?",
+        "해군교육사 케이스 스터디 있나?",
+    ],
+}
+
 TEAMS: dict[str, dict[str, Any]] = {
     "rag": {
         "name": "Team RAG",
@@ -129,6 +152,27 @@ SYSTEM_PROMPTS = {
         "Architect 단계로 넘기기 전에 사용자 확인이 필요한 항목 3-5개.\n\n"
         "코드는 생성하지 마라. 600-1200 단어 사이로 농축. URL은 검증 가능한 것만 넣고 의심스러우면 생략."
     ),
+    "architect": (
+        "당신은 코드코리아 마케팅 에이전트 시스템의 한 팀에 소속된 ARCHITECT입니다. "
+        "SCOUT 산출물과 사용자 결정 사항을 입력으로 받아 구체적 설계를 작성한다. "
+        "출력은 반드시 한국어 마크다운으로, 다음 구조를 따른다:\n\n"
+        "## 1. 시스템 개요\n"
+        "이 Epic이 만들 컴포넌트 1단락 + 데이터 흐름을 ASCII / mermaid로 1개.\n\n"
+        "## 2. 데이터 모델 / 인터페이스\n"
+        "신규 또는 변경되는 테이블 컬럼, 함수 시그니처, JSON schema, MCP Tool 스펙 등을 "
+        "코드 블록으로 명시. 기존 Supabase 스키마(0001-0004)와 충돌 없이 결합해야 한다.\n\n"
+        "## 3. 외부 호출 / 의존성\n"
+        "사용할 라이브러리·SDK·API와 버전, 인증 방식, 에러 처리 정책.\n\n"
+        "## 4. 단계별 구현 체크리스트\n"
+        "Builder가 그대로 따라갈 수 있도록 파일 단위·함수 단위로 8-15개 체크박스. "
+        "각 항목 옆에 예상 LOC와 의존하는 다른 항목 표시.\n\n"
+        "## 5. 테스트 전략\n"
+        "Phase 0 게이트 (CLI 한국어 질의 5초 안 답변) 또는 해당 Epic의 검증 조건을 "
+        "어떻게 확인할지. 단위 / 통합 / 평가 세트 활용 방안.\n\n"
+        "## 6. 위험 요소 & 완화\n"
+        "구현 중 깨질 가능성 높은 부분 3-5개와 대비책. 사용자 확인 필요 항목 있으면 명시.\n\n"
+        "코드 블록 안의 실제 구현 코드는 시그니처 + 1-2줄 본문 정도까지만. 완성 코드는 Builder 단계."
+    ),
 }
 
 
@@ -143,16 +187,50 @@ def load_keys() -> list[str]:
     return keys
 
 
-def make_user_message(team: dict[str, Any], phase: str) -> str:
+def _read_scout_output(team: dict[str, Any]) -> str:
+    """Read the Scout markdown from the team's worktree for Architect input."""
+    scout_file = team["worktree"] / "docs" / "wave2" / "scout.md"
+    if not scout_file.exists():
+        return "(scout.md not found; run --phase scout first)"
+    return scout_file.read_text(encoding="utf-8")
+
+
+def _format_decisions() -> str:
+    eval_seed_list = "\n".join(f"  {i+1}. {q}" for i, q in enumerate(DECISIONS["eval_seed"]))
     return (
+        f"- Drive 인증: {DECISIONS['drive_auth']}\n"
+        f"- 청킹 사이즈: {DECISIONS['chunking']}\n"
+        f"- 알림 채널: {DECISIONS['alert_channel']}\n"
+        f"- 가격 관리: {DECISIONS['pricing']}\n"
+        f"- 평가 세트 시드 (Architect가 이 5개 패턴을 살려 20개로 확장):\n{eval_seed_list}"
+    )
+
+
+def make_user_message(team: dict[str, Any], phase: str) -> str:
+    base = (
         f"# 팀\n{team['name']} (Epic {team['epic']}: {team['epic_title']})\n\n"
         f"# 작업 범위 (todo 문서 발췌)\n{team['scope']}\n\n"
-        f"# 이미 결정된 인프라\n- LLM: MiniMax-M2.7 (Anthropic SDK 호환 엔드포인트)\n"
-        f"- Supabase: TEAMKODEKOREA (ap-northeast-2). 마이그레이션 0001-0003 적용 완료.\n"
+        f"# 이미 적용된 인프라\n"
+        f"- LLM: MiniMax-M2.7 (Anthropic SDK 호환 엔드포인트 https://api.minimax.io/anthropic)\n"
+        f"- Supabase: TEAMKODEKOREA (ap-northeast-2). 마이그레이션 0001-0004 적용 완료.\n"
         f"- {team['supabase_context']}\n\n"
-        f"# SCOUT 조사 초점\n{team['scout_focus']}\n\n"
-        f"# 작업\n{phase.upper()} 산출물을 시스템 프롬프트가 지정한 구조로 작성."
     )
+    if phase == "scout":
+        return base + (
+            f"# SCOUT 조사 초점\n{team['scout_focus']}\n\n"
+            f"# 작업\nSCOUT 산출물을 시스템 프롬프트가 지정한 구조로 작성."
+        )
+    if phase == "architect":
+        return base + (
+            f"# 사용자 결정 사항 (Architect는 이 결정을 전제로 설계)\n"
+            f"{_format_decisions()}\n\n"
+            f"# SCOUT 산출물 (이 팀이 작성한 조사 보고서)\n"
+            f"{_read_scout_output(team)}\n\n"
+            f"# 작업\nARCHITECT 산출물을 시스템 프롬프트가 지정한 구조로 작성. "
+            f"SCOUT의 추천 셋업과 사용자 결정 사항을 모두 반영하고, SCOUT '미해결 질문' "
+            f"중 사용자 결정으로 답이 나온 것은 닫고, 닫히지 않은 것은 '6. 위험 요소' 절에 명시."
+        )
+    raise ValueError(f"unknown phase: {phase}")
 
 
 async def call_role(
@@ -239,7 +317,7 @@ def persist_team_output(team: dict[str, Any], phase: str, result: dict[str, Any]
 
 async def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--phase", required=True, choices=["scout"])
+    parser.add_argument("--phase", required=True, choices=["scout", "architect"])
     parser.add_argument(
         "--teams",
         default="rag,mcp,orch",
