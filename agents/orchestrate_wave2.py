@@ -152,6 +152,31 @@ SYSTEM_PROMPTS = {
         "Architect 단계로 넘기기 전에 사용자 확인이 필요한 항목 3-5개.\n\n"
         "코드는 생성하지 마라. 600-1200 단어 사이로 농축. URL은 검증 가능한 것만 넣고 의심스러우면 생략."
     ),
+    "builder": (
+        "당신은 코드코리아 마케팅 에이전트 시스템의 한 팀에 소속된 BUILDER입니다. "
+        "ARCHITECT 설계를 입력으로 받아 실제 파일들을 생성한다.\n\n"
+        "출력은 반드시 다음 형태의 단일 JSON 객체 하나로만 응답한다. "
+        "JSON 앞뒤에 마크다운 코드 펜스, 설명, 주석 금지. 순수 JSON.\n\n"
+        "{\n"
+        '  \"files\": [\n'
+        "    {\n"
+        "      \"path\": \"<리포지토리 루트 기준 상대 경로. 예: agents/rag/search.py>\",\n"
+        "      \"lang\": \"<typescript|python|sql|markdown|json|yaml|toml>\",\n"
+        "      \"content\": \"<파일 전체 내용. JSON 문자열이므로 줄바꿈은 \\\\n, 따옴표는 \\\\\\\" 로 이스케이프>\"\n"
+        "    }\n"
+        "  ],\n"
+        "  \"notes\": \"<Builder 메모: 누락된 부분, 가정, 통합 시 주의점 등 짧게>\"\n"
+        "}\n\n"
+        "구현 규칙:\n"
+        "- 최대 8개 파일까지 생성한다. ARCHITECT 체크리스트의 핵심 항목만 우선 구현.\n"
+        "- 각 파일 content는 완성 상태여야 한다. 'TODO', 'FIXME', '... 생략', '나머지 구현' 같은 미완성 표식 금지.\n"
+        "- SQL 마이그레이션은 infra/supabase/migrations/ 아래 0005부터 순번 부여.\n"
+        "- TypeScript는 import 경로 정확히. 외부 패키지는 package.json에 명시.\n"
+        "- Python 단일 스크립트는 PEP 723 inline metadata (# /// script ... # ///) 우선 사용.\n"
+        "- 기존 파일 수정이 필요하면 path를 기존 파일 경로로 두고 content에 전체 새 내용을 넣는다 (Builder는 diff가 아니라 full content).\n"
+        "- pricing-aware cost 컴퓨테이션, RLS, 에러 핸들링은 빠뜨리지 말 것.\n"
+        "- 통합 인터페이스(예: rag.hybrid_search RPC, agent_runs 로깅)는 ARCHITECT 명세 그대로 따른다."
+    ),
     "architect": (
         "당신은 코드코리아 마케팅 에이전트 시스템의 한 팀에 소속된 ARCHITECT입니다. "
         "SCOUT 산출물과 사용자 결정 사항을 입력으로 받아 구체적 설계를 작성한다. "
@@ -230,6 +255,19 @@ def make_user_message(team: dict[str, Any], phase: str) -> str:
             f"SCOUT의 추천 셋업과 사용자 결정 사항을 모두 반영하고, SCOUT '미해결 질문' "
             f"중 사용자 결정으로 답이 나온 것은 닫고, 닫히지 않은 것은 '6. 위험 요소' 절에 명시."
         )
+    if phase == "builder":
+        architect_file = team["worktree"] / "docs" / "wave2" / "architect.md"
+        architect_md = (
+            architect_file.read_text(encoding="utf-8")
+            if architect_file.exists()
+            else "(architect.md not found; run --phase architect first)"
+        )
+        return base + (
+            f"# 사용자 결정 사항\n{_format_decisions()}\n\n"
+            f"# ARCHITECT 설계 (이 팀의 설계 문서)\n{architect_md}\n\n"
+            f"# 작업\n시스템 프롬프트가 지정한 JSON 형식 그대로 응답. "
+            f"각 파일은 완성된 상태로 생성. 외부 환경변수는 .env에 이미 정의된 이름을 사용."
+        )
     raise ValueError(f"unknown phase: {phase}")
 
 
@@ -286,6 +324,75 @@ async def call_role(
     }
 
 
+def _extract_json_object(text: str) -> dict[str, Any] | None:
+    """Pull the outermost JSON object out of a MiniMax response.
+
+    Builder returns a JSON object, but MiniMax sometimes wraps it in
+    ```json ... ``` fences or prepends/appends prose. Strip fences first,
+    then try json.loads on progressively trimmed substrings.
+    """
+    import json
+    import re
+
+    candidate = text.strip()
+    fence = re.search(r"```(?:json)?\s*(\{.*\})\s*```", candidate, re.DOTALL)
+    if fence:
+        candidate = fence.group(1)
+
+    try:
+        return json.loads(candidate)
+    except Exception:
+        pass
+
+    first = candidate.find("{")
+    last = candidate.rfind("}")
+    if first != -1 and last != -1 and last > first:
+        sliced = candidate[first : last + 1]
+        try:
+            return json.loads(sliced)
+        except Exception:
+            return None
+    return None
+
+
+def _write_builder_files(
+    team: dict[str, Any], parsed: dict[str, Any]
+) -> tuple[list[str], list[str]]:
+    """Write each file in the JSON manifest into the team's worktree.
+
+    Returns (written_paths, errors).
+    """
+    written: list[str] = []
+    errors: list[str] = []
+    files = parsed.get("files", [])
+    if not isinstance(files, list):
+        errors.append("manifest 'files' is not a list")
+        return written, errors
+
+    worktree: Path = team["worktree"]
+    for i, entry in enumerate(files):
+        if not isinstance(entry, dict):
+            errors.append(f"files[{i}] not an object")
+            continue
+        path_str = entry.get("path")
+        content = entry.get("content")
+        if not path_str or content is None:
+            errors.append(f"files[{i}] missing path or content")
+            continue
+
+        path = (worktree / path_str).resolve()
+        try:
+            path.relative_to(worktree.resolve())
+        except ValueError:
+            errors.append(f"files[{i}] path '{path_str}' escapes worktree; skipped")
+            continue
+
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content, encoding="utf-8")
+        written.append(str(path.relative_to(worktree)))
+    return written, errors
+
+
 def persist_team_output(team: dict[str, Any], phase: str, result: dict[str, Any]) -> Path:
     out_dir = team["worktree"] / "docs" / "wave2"
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -311,13 +418,33 @@ def persist_team_output(team: dict[str, Any], phase: str, result: dict[str, Any]
     if thinking:
         body += f"\n\n<details><summary>thinking ({len(thinking)} chars)</summary>\n\n{thinking}\n\n</details>\n"
 
+    if phase == "builder" and result.get("status") == "succeeded":
+        parsed = _extract_json_object(result.get("text", ""))
+        if parsed is None:
+            result["builder_parse_error"] = "could not extract JSON manifest from response"
+            body += "\n\n> **builder parse error**: response was not valid JSON.\n"
+        else:
+            written, errors = _write_builder_files(team, parsed)
+            result["builder_written"] = written
+            result["builder_errors"] = errors
+            result["builder_notes"] = parsed.get("notes", "")
+            file_list = "\n".join(f"- `{p}`" for p in written) if written else "(none)"
+            err_list = "\n".join(f"- {e}" for e in errors) if errors else ""
+            body = (
+                f"# Builder run summary\n\n"
+                f"## Files written ({len(written)})\n{file_list}\n\n"
+                + (f"## Parse / write errors\n{err_list}\n\n" if errors else "")
+                + f"## Notes from Builder\n{parsed.get('notes', '(none)')}\n\n"
+                f"---\n\n<details><summary>raw response</summary>\n\n{body}\n\n</details>\n"
+            )
+
     out_file.write_text(header + body, encoding="utf-8")
     return out_file
 
 
 async def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--phase", required=True, choices=["scout", "architect"])
+    parser.add_argument("--phase", required=True, choices=["scout", "architect", "builder"])
     parser.add_argument(
         "--teams",
         default="rag,mcp,orch",
@@ -364,6 +491,10 @@ async def main() -> int:
                 "stop_reason": result.get("stop_reason"),
                 "output_file": str(path.relative_to(REPO_ROOT.parent)),
                 "error": result.get("error"),
+                "builder_written": result.get("builder_written"),
+                "builder_errors": result.get("builder_errors"),
+                "builder_notes": result.get("builder_notes"),
+                "builder_parse_error": result.get("builder_parse_error"),
             }
         )
         status_tag = "OK " if result.get("status") == "succeeded" else "FAIL"
